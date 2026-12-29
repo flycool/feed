@@ -71,9 +71,8 @@ def dedupe_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
             parent = pre.parent
             if parent and parent.name == "div":
                 classes = parent.get("class", [])
-                if any(c in classes for c in ["dark:hidden", "hidden", "dark:block"]):
+                if any(c in classes for c in ["hidden dark:block", "hidden", "dark:block"]):
                     parent.decompose()
-                    continue  # 父节点已删除，无需再处理 pre
             else:
                 pre.decompose()
         else:
@@ -82,37 +81,37 @@ def dedupe_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
     return soup
 
 
-def normalize_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
-    """把 shiki 高亮结构的 <pre> 归一化为干净的 <pre><code>，去掉 span 包裹。"""
-    for pre in soup.find_all("pre"):
-        # 提取纯文本：每个 <span class="line"> 是一行
-        lines = pre.find_all("span", class_="line")
-        if lines:
-            code_text = "\n".join(line.get_text() for line in lines)
-        else:
-            code_text = pre.get_text()
+# def normalize_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
+#     """把 shiki 高亮结构的 <pre> 归一化为干净的 <pre><code>，去掉 span 包裹。"""
+#     for pre in soup.find_all("pre"):
+#         # 提取纯文本：每个 <span class="line"> 是一行
+#         lines = pre.find_all("span", class_="line")
+#         if lines:
+#             code_text = "\n".join(line.get_text() for line in lines)
+#         else:
+#             code_text = pre.get_text()
 
-        # 尝试从外层 class 推断语言（可选）
-        lang = ""
-        code_tag = pre.find("code")
-        if code_tag and code_tag.get("class"):
-            for cls in code_tag["class"]:
-                if cls.startswith("language-"):
-                    lang = cls.replace("language-", "")
-                    break
+#         # 尝试从外层 class 推断语言（可选）
+#         lang = "kotlin"
+#         code_tag = pre.find("code")
+#         if code_tag and code_tag.get("class"):
+#             for cls in code_tag["class"]:
+#                 if cls.startswith("language-"):
+#                     lang = cls.replace("language-", "")
+#                     break
 
-        # 重建干净的 pre/code
-        new_pre = soup.new_tag("pre")
-        new_code = soup.new_tag("code")
-        if lang:
-            new_code["class"] = f"language-{lang}"
-        new_code.string = code_text
-        new_pre.append(new_code)
+#         # 重建干净的 pre/code
+#         new_pre = soup.new_tag("pre")
+#         new_code = soup.new_tag("code")
+#         if lang:
+#             new_code["class"] = f"language-{lang}"
+#         new_code.string = code_text
+#         new_pre.append(new_code)
 
-        # 替换原来的 pre
-        pre.replace_with(new_pre)
+#         # 替换原来的 pre
+#         pre.replace_with(new_pre)
 
-    return soup
+#     return soup
 
 
 def rewrite_medium_images(soup: BeautifulSoup) -> BeautifulSoup:
@@ -167,7 +166,7 @@ def get_html(browser, entry):
     soup = BeautifulSoup(html, "html.parser")
 
     soup = dedupe_code_blocks(soup)
-    soup = normalize_code_blocks(soup)
+    # soup = normalize_code_blocks(soup)
     soup = rewrite_medium_images(soup)
     soup = append_blog_url(soup, freeurl)
     return str(soup)
