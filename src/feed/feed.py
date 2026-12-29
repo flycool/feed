@@ -3,7 +3,6 @@ import re
 import sys
 import json
 import subprocess
-import feedparser
 from pathlib import Path
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
@@ -14,6 +13,12 @@ SEEN_DB = Path.home() / ".feedsnap" / "proandroiddev_seen.db"
 MD_DIR = Path("D:/resources/Downloads")
 move_file_script_path = "E:/BaiduSyncdisk/movefile.pyw"
 pre_freedium_url = "https://freedium-mirror.cfd/"
+
+# 真实桌面浏览器 UA，配合下方 launch 参数降低被反爬拦截的概率
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 
 # 匹配 /img/medium/700/1*rJfCNrY04zQjt9t3zD8fuQ.png 这类路径
 MEDIUM_IMG_RE = re.compile(r"/img/medium/(\d+)/([^/?#]+)")
@@ -44,18 +49,28 @@ def get_new_items():
     if result.returncode != 0:
         print(f"feedsnap 失败: {result.stderr}", file=sys.stderr)
         return None
-    data = json.loads(result.stdout)
+
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        print(f"解析 JSON 失败: {result.stdout}", file=sys.stderr)
+        return None
+
     return data.get("data", {}).get("entries", [])
 
 
-def get_html_with_playwright(browser, url: str):
-    page = browser.new_page()
-
-    page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_selector("article", timeout=15000)
-    article_html = page.locator("article").evaluate("el => el.outerHTML")
-
-    page.close()
+def get_html_with_playwright(context, url: str):
+    # 复用 process 中创建的 context（含统一 user_agent），只按篇开/关 page
+    context.route("**/*", lambda route: route.abort()
+                  if route.request.resource_type in ("image", "font", "media")
+                  else route.continue_())
+    page = context.new_page()
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_selector("article", timeout=15000)
+        article_html = page.locator("article").evaluate("el => el.outerHTML")
+    finally:
+        page.close()
 
     return article_html
 
@@ -70,9 +85,10 @@ def dedupe_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
             # 连同它外层的主题包装 div 一起删掉，避免留下空容器
             parent = pre.parent
             if parent and parent.name == "div":
-                classes = parent.get("class", [])
-                if any(c in classes for c in ["hidden dark:block", "hidden", "dark:block"]):
+                classes = set(parent.get("class", []))
+                if classes & {"hidden", "dark:block", "dark:hidden"}:
                     parent.decompose()
+                    continue
             else:
                 pre.decompose()
         else:
@@ -146,7 +162,7 @@ def append_blog_url(soup: BeautifulSoup, url: str) -> BeautifulSoup:
 
     # 创建一个新的段落，包含原文链接
     footer_p = soup.new_tag("p")
-    footer_p.string = "原文链接: "
+    footer_p.string = "镜像链接: "
     link_tag = soup.new_tag("a", href=url)
     link_tag.string = url
     footer_p.append(link_tag)
@@ -157,12 +173,12 @@ def append_blog_url(soup: BeautifulSoup, url: str) -> BeautifulSoup:
     return soup
 
 
-def get_html(browser, entry):
+def get_html(context, entry):
     url = entry.get("url", "")
     freeurl = pre_freedium_url + url.split("://")[-1].split("/", 1)[-1]
     print(f"Fetching HTML for: {entry.get('title', 'Untitled')} -> {freeurl}")
 
-    html = get_html_with_playwright(browser, freeurl)
+    html = get_html_with_playwright(context, freeurl)
     soup = BeautifulSoup(html, "html.parser")
 
     soup = dedupe_code_blocks(soup)
@@ -188,19 +204,16 @@ def run_move_file_script():
     )
     if result.returncode != 0:
         print(
-            f"movefile 失败: {result.stderr.decode(errors='replace')}", file=sys.stderr)
+            f"movefile 失败: {result.stderr}", file=sys.stderr)
         return False
     return True
 
 
-def convert_with_markitdown(html, entry, output_path: Path):
-    date = entry.get("published", "")
-    title = entry.get("title", "Untitled")
+def convert_with_markitdown(md: MarkItDown, html: str, entry: dict, output_path: Path):
+    date = safe_filename(entry.get("published", ""))
+    title = safe_filename(entry.get("title", "Untitled"))
     filename = f"{date} {title}.md"
 
-    filename = safe_filename(filename)
-
-    md = MarkItDown()
     result = md.convert_stream(
         io.BytesIO(html.encode("utf-8")),
         file_extension=".html"
@@ -211,7 +224,7 @@ def convert_with_markitdown(html, entry, output_path: Path):
 
 
 def process():
-    MD_DIR.mkdir(exist_ok=True)
+    MD_DIR.mkdir(parents=True, exist_ok=True)
 
     new_entries = get_new_items()
     if not new_entries:
@@ -221,14 +234,21 @@ def process():
     print(f"发现 {len(new_entries)} 篇新文章，开始逐个转换：\n")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        # disable-gpu 避免某些环境下的渲染问题
+        browser = p.chromium.launch(headless=True, args=["--disable-gpu"])
+        context = browser.new_context(user_agent=USER_AGENT)
         success = 0
-        for _, entry in enumerate(new_entries[:3], 0):
-            cleaned_html = get_html(browser, entry)
+        md = MarkItDown()
+        for entry in new_entries:
+            try:
+                cleaned_html = get_html(context, entry)
+                convert_with_markitdown(md, cleaned_html, entry, MD_DIR)
+                success += 1
+            except Exception as e:
+                print(
+                    f"处理文章时出错 {entry.get('title', 'Untitled')}: {e}", file=sys.stderr)
 
-            convert_with_markitdown(cleaned_html, entry, MD_DIR)
-            success += 1
-
+        context.close()
         browser.close()
 
     print(f"\n完成：{success}/{len(new_entries)} 篇转换成功。")
