@@ -139,15 +139,15 @@ def rewrite_medium_images(soup: BeautifulSoup) -> BeautifulSoup:
             continue
         width = m.group(1)
         image_id = m.group(2)
-        # Medium CDN 格式：v2/resize:fit:<width>/<image_id>
-        img["src"] = f"https://miro.medium.com/v2/resize:fit:{width}/{image_id}"
+        # Medium CDN 格式：v2/resize:fit:<width>/format:webp/<image_id>
+        img["src"] = f"https://miro.medium.com/v2/resize:fit:{width}/format:webp/{image_id}"
 
     # 有些图片用 srcset，顺手处理一下
     for img in soup.find_all("img", srcset=True):
         srcset = img["srcset"]
         if "/img/medium/" in srcset:
             img["srcset"] = MEDIUM_IMG_RE.sub(
-                lambda mm: f"https://miro.medium.com/v2/resize:fit:{mm.group(1)}/{mm.group(2)}",
+                lambda mm: f"https://miro.medium.com/v2/resize:fit:{mm.group(1)}/format:webp/{mm.group(2)}",
                 srcset,
             )
 
