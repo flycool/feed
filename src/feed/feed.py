@@ -1,7 +1,9 @@
 import io
 import re
 import sys
+import time
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -23,6 +25,7 @@ USER_AGENT = (
 # 匹配 /img/medium/700/1*rJfCNrY04zQjt9t3zD8fuQ.png 这类路径
 MEDIUM_IMG_RE = re.compile(r"/img/medium/(\d+)/([^/?#]+)")
 
+
 # {
 #   "data": {
 #     "entries": [
@@ -36,12 +39,16 @@ MEDIUM_IMG_RE = re.compile(r"/img/medium/(\d+)/([^/?#]+)")
 #   }
 # }
 
+def init_seen_db():
+    conn = sqlite3.connect(SEEN_DB)
+    conn.execute("CREATE TABLE IF NOT EXISTS seen (url TEXT PRIMARY KEY)")
+    conn.commit()
+    return conn
 
-def get_new_items():
+
+def get_all_items():
     cmd = [
         "feedsnap", FEED_URL,
-        "--dedup",
-        "--seen-db", str(SEEN_DB),
         "--output", "json",
         "--limit", "10"
     ]
@@ -59,11 +66,24 @@ def get_new_items():
     return data.get("data", {}).get("entries", [])
 
 
+def filter_new_entries(entries):
+    conn = init_seen_db()
+    seen = {row[0] for row in conn.execute("SELECT url FROM seen")}
+    conn.close()
+    return [e for e in entries if e.get("url") not in seen]
+
+
+def mark_seen(entry):
+    url = entry.get("url")
+    conn = init_seen_db()
+    conn.execute(
+        "INSERT OR IGNORE INTO seen (url) VALUES (?)", (url,))
+    conn.commit()
+    conn.close()
+
+
 def get_html_with_playwright(context, url: str):
     # 复用 process 中创建的 context（含统一 user_agent），只按篇开/关 page
-    context.route("**/*", lambda route: route.abort()
-                  if route.request.resource_type in ("image", "font", "media")
-                  else route.continue_())
     page = context.new_page()
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -173,19 +193,39 @@ def append_blog_url(soup: BeautifulSoup, url: str) -> BeautifulSoup:
     return soup
 
 
-def get_html(context, entry):
+def get_html(context, entry, max_retries=3):
     url = entry.get("url", "")
     freeurl = pre_freedium_url + url.split("://")[-1].split("/", 1)[-1]
-    print(f"Fetching HTML for: {entry.get('title', 'Untitled')} -> {freeurl}")
 
-    html = get_html_with_playwright(context, freeurl)
-    soup = BeautifulSoup(html, "html.parser")
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            print(
+                f"Fetching HTML ({attempt}/{max_retries}): {entry.get('title', 'Untitled')} -> {freeurl}")
 
-    soup = dedupe_code_blocks(soup)
-    # soup = normalize_code_blocks(soup)
-    soup = rewrite_medium_images(soup)
-    soup = append_blog_url(soup, freeurl)
-    return str(soup)
+            html = get_html_with_playwright(context, freeurl)
+            soup = BeautifulSoup(html, "html.parser")
+
+            pre_codes = soup.find_all("pre")
+            for pre in pre_codes:
+                code = pre.get_text()
+                if code.strip() == "":
+                    raise ValueError("Empty <pre> block found")
+
+            soup = dedupe_code_blocks(soup)
+            # soup = normalize_code_blocks(soup)
+            soup = rewrite_medium_images(soup)
+            soup = append_blog_url(soup, freeurl)
+
+            return str(soup)
+
+        except Exception as e:
+            last_err = e
+            print(f"  第 {attempt} 次失败: {e}", file=sys.stderr)
+            if attempt < max_retries:
+                time.sleep(2 * attempt)  # 指数退避
+
+    raise RuntimeError(f"重试 {max_retries} 次后仍失败: {last_err}")
 
 
 def safe_filename(title: str, max_len: int = 120) -> str:
@@ -219,14 +259,26 @@ def convert_with_markitdown(md: MarkItDown, html: str, entry: dict, output_path:
         file_extension=".html"
     )
     markdown_text = result.text_content
+
+    if not markdown_text.strip():
+        print(f"  转换结果为空: {filename}", file=sys.stderr)
+        return False
+
     with open(output_path / filename, "w", encoding="utf-8") as f:
         f.write(markdown_text)
+
+    return True
 
 
 def process():
     MD_DIR.mkdir(parents=True, exist_ok=True)
 
-    new_entries = get_new_items()
+    all_items = get_all_items()
+    if not all_items:
+        print("没有获取到文章。")
+        sys.exit(0)
+
+    new_entries = filter_new_entries(all_items)
     if not new_entries:
         print("没有新文章。")
         sys.exit(0)
@@ -237,13 +289,18 @@ def process():
         # disable-gpu 避免某些环境下的渲染问题
         browser = p.chromium.launch(headless=True, args=["--disable-gpu"])
         context = browser.new_context(user_agent=USER_AGENT)
+        context.route("**/*", lambda route: route.abort()
+                      if route.request.resource_type in ("image", "font", "media")
+                      else route.continue_())
+
         success = 0
         md = MarkItDown()
         for entry in new_entries:
             try:
                 cleaned_html = get_html(context, entry)
-                convert_with_markitdown(md, cleaned_html, entry, MD_DIR)
-                success += 1
+                if convert_with_markitdown(md, cleaned_html, entry, MD_DIR):
+                    mark_seen(entry)
+                    success += 1
             except Exception as e:
                 print(
                     f"处理文章时出错 {entry.get('title', 'Untitled')}: {e}", file=sys.stderr)
