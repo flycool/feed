@@ -4,23 +4,33 @@ import sys
 import time
 import json
 import sqlite3
+import requests
 import subprocess
 from pathlib import Path
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 from markitdown import MarkItDown
+from configparser import ConfigParser
 
-FEED_URL = "https://proandroiddev.com/feed"
+confdir = Path(__file__).parent
+conffile = confdir / "config.ini"
+
+config = ConfigParser()
+config.read(conffile, encoding="utf-8")
+
+FEED_URL = config.get("config", "FEED_URL")
+MD_DIR = Path(config.get("config", "MD_DIR"))
+move_file_script_path = config.get("config", "move_file_script_path")
+pre_freedium_url = config.get("config", "pre_freedium_url")
+
 SEEN_DB = Path.home() / ".feedsnap" / "proandroiddev_seen.db"
-MD_DIR = Path("D:/resources/Downloads")
-move_file_script_path = "E:/BaiduSyncdisk/movefile.pyw"
-pre_freedium_url = "https://freedium-mirror.cfd/"
 
 # 真实桌面浏览器 UA，配合下方 launch 参数降低被反爬拦截的概率
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+
 
 # 匹配 /img/medium/700/1*rJfCNrY04zQjt9t3zD8fuQ.png 这类路径
 MEDIUM_IMG_RE = re.compile(r"/img/medium/(\d+)/([^/?#]+)")
@@ -80,6 +90,43 @@ def mark_seen(entry):
         "INSERT OR IGNORE INTO seen (url) VALUES (?)", (url,))
     conn.commit()
     conn.close()
+
+
+def keep_db_rows(limit):
+    conn = init_seen_db()
+    conn.execute(
+        "DELETE FROM seen WHERE rowid not IN (SELECT rowid FROM seen ORDER BY rowid DESC LIMIT ?)", (limit,))
+    conn.commit()
+    conn.close()
+
+
+def get_html_with_curl(url: str) -> str:
+    # cmd = [
+    #     "curl",
+    #     "-L",
+    #     "-s",
+    #     "-A", USER_AGENT,
+    #     url,
+    # ]
+    # result = subprocess.run(cmd, capture_output=True,
+    #                         text=True, encoding="utf-8", errors="replace")
+
+    # if result.returncode != 0:
+    #     error_msg = f"curl 失败 (exit code {result.returncode}): {result.stderr}"
+    #     print(error_msg, file=sys.stderr)
+    #     raise RuntimeError(error_msg)
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    resp = requests.get(url, headers=headers, timeout=15, allow_redirects=True)
+    resp.encoding = resp.apparent_encoding
+    html = resp.text
+
+    return html
 
 
 def get_html_with_playwright(context, url: str):
@@ -176,19 +223,14 @@ def rewrite_medium_images(soup: BeautifulSoup) -> BeautifulSoup:
 
 def append_blog_url(soup: BeautifulSoup, url: str) -> BeautifulSoup:
     """在文章末尾添加原文链接，方便引用。"""
-    article = soup.find("article")
-    if not article:
-        return soup
 
-    # 创建一个新的段落，包含原文链接
     footer_p = soup.new_tag("p")
     footer_p.string = "镜像链接: "
     link_tag = soup.new_tag("a", href=url)
     link_tag.string = url
     footer_p.append(link_tag)
 
-    # 添加到文章末尾
-    article.append(footer_p)
+    soup.append(footer_p)
 
     return soup
 
@@ -203,8 +245,9 @@ def get_html(context, entry, max_retries=3):
             print(
                 f"Fetching HTML ({attempt}/{max_retries}): {entry.get('title', 'Untitled')} -> {freeurl}")
 
-            html = get_html_with_playwright(context, freeurl)
-            soup = BeautifulSoup(html, "html.parser")
+            # html = get_html_with_playwright(context, freeurl)
+            html = get_html_with_curl(freeurl)
+            soup = BeautifulSoup(html, "html.parser").find("article")
 
             pre_codes = soup.find_all("pre")
             for pre in pre_codes:
@@ -309,6 +352,8 @@ def process():
         browser.close()
 
     print(f"\n完成：{success}/{len(new_entries)} 篇转换成功。")
+
+    keep_db_rows(10)
 
     # run_move_file_script()
 
