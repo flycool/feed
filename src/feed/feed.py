@@ -273,7 +273,7 @@ def process():
 
         success = 0
         md = MarkItDown()
-        for entry in new_entries[:1]:
+        for entry in new_entries:
             try:
                 cleaned_html = get_html(context, entry)
                 if convert_with_markitdown(md, cleaned_html, entry, MD_DIR):
