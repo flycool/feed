@@ -4,7 +4,6 @@ import sys
 import time
 import json
 import sqlite3
-import requests
 import subprocess
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -100,35 +99,6 @@ def keep_db_rows(limit):
     conn.close()
 
 
-def get_html_with_curl(url: str) -> str:
-    # cmd = [
-    #     "curl",
-    #     "-L",
-    #     "-s",
-    #     "-A", USER_AGENT,
-    #     url,
-    # ]
-    # result = subprocess.run(cmd, capture_output=True,
-    #                         text=True, encoding="utf-8", errors="replace")
-
-    # if result.returncode != 0:
-    #     error_msg = f"curl 失败 (exit code {result.returncode}): {result.stderr}"
-    #     print(error_msg, file=sys.stderr)
-    #     raise RuntimeError(error_msg)
-
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-
-    resp = requests.get(url, headers=headers, timeout=15, allow_redirects=True)
-    resp.encoding = resp.apparent_encoding
-    html = resp.text
-
-    return html
-
-
 def get_html_with_playwright(context, url: str):
     # 复用 process 中创建的 context（含统一 user_agent），只按篇开/关 page
     page = context.new_page()
@@ -162,39 +132,6 @@ def dedupe_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
             seen.add(text)
 
     return soup
-
-
-# def normalize_code_blocks(soup: BeautifulSoup) -> BeautifulSoup:
-#     """把 shiki 高亮结构的 <pre> 归一化为干净的 <pre><code>，去掉 span 包裹。"""
-#     for pre in soup.find_all("pre"):
-#         # 提取纯文本：每个 <span class="line"> 是一行
-#         lines = pre.find_all("span", class_="line")
-#         if lines:
-#             code_text = "\n".join(line.get_text() for line in lines)
-#         else:
-#             code_text = pre.get_text()
-
-#         # 尝试从外层 class 推断语言（可选）
-#         lang = "kotlin"
-#         code_tag = pre.find("code")
-#         if code_tag and code_tag.get("class"):
-#             for cls in code_tag["class"]:
-#                 if cls.startswith("language-"):
-#                     lang = cls.replace("language-", "")
-#                     break
-
-#         # 重建干净的 pre/code
-#         new_pre = soup.new_tag("pre")
-#         new_code = soup.new_tag("code")
-#         if lang:
-#             new_code["class"] = f"language-{lang}"
-#         new_code.string = code_text
-#         new_pre.append(new_code)
-
-#         # 替换原来的 pre
-#         pre.replace_with(new_pre)
-
-#     return soup
 
 
 def rewrite_medium_images(soup: BeautifulSoup) -> BeautifulSoup:
@@ -245,8 +182,7 @@ def get_html(context, entry, max_retries=3):
             print(
                 f"Fetching HTML ({attempt}/{max_retries}): {entry.get('title', 'Untitled')} -> {freeurl}")
 
-            # html = get_html_with_playwright(context, freeurl)
-            html = get_html_with_curl(freeurl)
+            html = get_html_with_playwright(context, freeurl)
             soup = BeautifulSoup(html, "html.parser").find("article")
 
             pre_codes = soup.find_all("pre")
@@ -256,7 +192,6 @@ def get_html(context, entry, max_retries=3):
                     raise ValueError("Empty <pre> block found")
 
             soup = dedupe_code_blocks(soup)
-            # soup = normalize_code_blocks(soup)
             soup = rewrite_medium_images(soup)
             soup = append_blog_url(soup, freeurl)
 
@@ -338,7 +273,7 @@ def process():
 
         success = 0
         md = MarkItDown()
-        for entry in new_entries:
+        for entry in new_entries[:1]:
             try:
                 cleaned_html = get_html(context, entry)
                 if convert_with_markitdown(md, cleaned_html, entry, MD_DIR):
