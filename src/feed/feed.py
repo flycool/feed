@@ -4,6 +4,7 @@ import sys
 import time
 import json
 import sqlite3
+import argparse
 import subprocess
 from pathlib import Path
 from bs4 import BeautifulSoup
@@ -11,18 +12,6 @@ from playwright.sync_api import sync_playwright
 from markitdown import MarkItDown
 from configparser import ConfigParser
 
-confdir = Path(__file__).parent
-conffile = confdir / "config.ini"
-
-config = ConfigParser()
-config.read(conffile, encoding="utf-8")
-
-FEED_URL = config.get("config", "FEED_URL")
-MD_DIR = Path(config.get("config", "MD_DIR"))
-move_file_script_path = config.get("config", "move_file_script_path")
-pre_freedium_url = config.get("config", "pre_freedium_url")
-
-SEEN_DB = Path.home() / ".feedsnap" / "proandroiddev_seen.db"
 
 # 真实桌面浏览器 UA，配合下方 launch 参数降低被反爬拦截的概率
 USER_AGENT = (
@@ -33,6 +22,36 @@ USER_AGENT = (
 
 # 匹配 /img/medium/700/1*rJfCNrY04zQjt9t3zD8fuQ.png 这类路径
 MEDIUM_IMG_RE = re.compile(r"/img/medium/(\d+)/([^/?#]+)")
+
+config_path = Path(__file__).parent / "config.ini"
+
+
+def load_config():
+    cfg = ConfigParser()
+    if not cfg.read(config_path, encoding="utf-8"):
+        raise FileNotFoundError(f"找不到配置文件: {config_path}")
+
+    general = {
+        "seen_limit": cfg.getint("general", "seen_limit", fallback=10),
+        "output_dir": cfg.get("general", "output_dir", fallback="."),
+        "move_file_script_path": cfg.get("general", "move_file_script_path", fallback=None),
+    }
+
+    subscriptions = {}
+    for section in cfg.sections():
+        if section == "general":
+            continue
+        feed_url = cfg.get(section, "feed_url", fallback=None)
+        pre_freedium_url = cfg.get(section, "pre_freedium_url", fallback="")
+        db_path = cfg.get(section, "db_path", fallback=None)
+        subscriptions[section] = {
+            "name": cfg.get(section, "name", fallback=section),
+            "feed_url": feed_url,
+            "pre_freedium_url": pre_freedium_url,
+            "db_path": db_path
+        }
+
+    return general, subscriptions
 
 
 # {
@@ -48,16 +67,17 @@ MEDIUM_IMG_RE = re.compile(r"/img/medium/(\d+)/([^/?#]+)")
 #   }
 # }
 
-def init_seen_db():
-    conn = sqlite3.connect(SEEN_DB)
+
+def init_seen_db(db_path):
+    conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE IF NOT EXISTS seen (url TEXT PRIMARY KEY)")
     conn.commit()
     return conn
 
 
-def get_all_items():
+def get_all_items(feed_url: str):
     cmd = [
-        "feedsnap", FEED_URL,
+        "feedsnap", feed_url,
         "--output", "json",
         "--limit", "10"
     ]
@@ -75,26 +95,20 @@ def get_all_items():
     return data.get("data", {}).get("entries", [])
 
 
-def filter_new_entries(entries):
-    conn = init_seen_db()
+def filter_new_entries(entries, db_path):
+    conn = init_seen_db(db_path)
     seen = {row[0] for row in conn.execute("SELECT url FROM seen")}
     conn.close()
     return [e for e in entries if e.get("url") not in seen]
 
 
-def mark_seen(entry):
+def mark_seen(entry, db_path, seen_limit):
     url = entry.get("url")
-    conn = init_seen_db()
+    conn = init_seen_db(db_path)
     conn.execute(
         "INSERT OR IGNORE INTO seen (url) VALUES (?)", (url,))
-    conn.commit()
-    conn.close()
-
-
-def keep_db_rows(limit):
-    conn = init_seen_db()
     conn.execute(
-        "DELETE FROM seen WHERE rowid not IN (SELECT rowid FROM seen ORDER BY rowid DESC LIMIT ?)", (limit,))
+        "DELETE FROM seen WHERE rowid not IN (SELECT rowid FROM seen ORDER BY rowid DESC LIMIT ?)", (seen_limit,))
     conn.commit()
     conn.close()
 
@@ -162,7 +176,7 @@ def append_blog_url(soup: BeautifulSoup, url: str) -> BeautifulSoup:
     """在文章末尾添加原文链接，方便引用。"""
 
     footer_p = soup.new_tag("p")
-    footer_p.string = "镜像链接: "
+    footer_p.string = "链接: "
     link_tag = soup.new_tag("a", href=url)
     link_tag.string = url
     footer_p.append(link_tag)
@@ -172,9 +186,11 @@ def append_blog_url(soup: BeautifulSoup, url: str) -> BeautifulSoup:
     return soup
 
 
-def get_html(context, entry, max_retries=3):
+def get_html(context, entry, sub, max_retries=3):
     url = entry.get("url", "")
-    freeurl = pre_freedium_url + url.split("://")[-1].split("/", 1)[-1]
+    path = url.split("://")[-1].split("/", 1)[-1]
+    freeurl = url if not sub.get(
+        "pre_freedium_url") else sub["pre_freedium_url"] + path
 
     last_err = None
     for attempt in range(1, max_retries + 1):
@@ -215,8 +231,8 @@ def safe_filename(title: str, max_len: int = 120) -> str:
     return name[:max_len] or "untitled"
 
 
-def run_move_file_script():
-    cmd = ["python", str(move_file_script_path)]
+def run_move_file_script(move_file_script_path):
+    cmd = ["python", move_file_script_path]
     result = subprocess.run(
         cmd, capture_output=True, text=True
     )
@@ -248,20 +264,52 @@ def convert_with_markitdown(md: MarkItDown, html: str, entry: dict, output_path:
     return True
 
 
+def choose_subscriptions(subscriptions: dict):
+    parser = argparse.ArgumentParser(description="选择要处理的订阅")
+    parser.add_argument(
+        "subs", nargs="*",
+        help="订阅 id，多个用空格分隔；不传则交互选择"
+    )
+    parser.add_argument("--all", action="store_true", help="处理所有订阅")
+    args = parser.parse_args()
+
+    if args.all:
+        return list(subscriptions.keys())
+
+    if args.subs:
+        invalid = [s for s in args.subs if s not in subscriptions]
+        if invalid:
+            print(f"未知订阅: {invalid}", file=sys.stderr)
+            sys.exit(1)
+        return args.subs
+
+    # 交互选择
+    keys = list(subscriptions.keys())
+    print("可用订阅：")
+    for i, k in enumerate(keys, 1):
+        print(f"  {i}. {k} ({subscriptions[k]['name']})")
+    print("  0. 全部")
+    choice = input("输入编号（多个用逗号分隔）: ").strip()
+    if choice == "0":
+        return keys
+    indices = [int(x.strip())
+               for x in choice.split(",") if x.strip().isdigit()]
+    return [keys[i - 1] for i in indices if 1 <= i <= len(keys)]
+
+
 def process():
+    general, subscriptions = load_config()
+    SEEN_LIMIT = general["seen_limit"]
+    MD_DIR = Path(general["output_dir"])
+    # move_file_script_path = general["move_file_script_path"]
+
+    slected = choose_subscriptions(subscriptions)
+    if not slected:
+        print("未选择任何订阅。")
+        sys.exit(0)
+
     MD_DIR.mkdir(parents=True, exist_ok=True)
-
-    all_items = get_all_items()
-    if not all_items:
-        print("没有获取到文章。")
-        sys.exit(0)
-
-    new_entries = filter_new_entries(all_items)
-    if not new_entries:
-        print("没有新文章。")
-        sys.exit(0)
-
-    print(f"发现 {len(new_entries)} 篇新文章，开始逐个转换：\n")
+    md = MarkItDown()
 
     with sync_playwright() as p:
         # disable-gpu 避免某些环境下的渲染问题
@@ -271,26 +319,35 @@ def process():
                       if route.request.resource_type in ("image", "font", "media")
                       else route.continue_())
 
-        success = 0
-        md = MarkItDown()
-        for entry in new_entries:
-            try:
-                cleaned_html = get_html(context, entry)
-                if convert_with_markitdown(md, cleaned_html, entry, MD_DIR):
-                    mark_seen(entry)
-                    success += 1
-            except Exception as e:
-                print(
-                    f"处理文章时出错 {entry.get('title', 'Untitled')}: {e}", file=sys.stderr)
+        for sub_id in slected:
+            sub = subscriptions[sub_id]
+            print(f"\n=== 处理订阅: {sub['name']} ===")
+            all_items = get_all_items(sub["feed_url"])
+            if not all_items:
+                continue
+            new_entries = filter_new_entries(all_items, sub["db_path"])
+            if not new_entries:
+                print("没有新文章。")
+                sys.exit(0)
+            print(f"发现 {len(new_entries)} 篇新文章，开始逐个转换：\n")
+
+            success = 0
+            for entry in new_entries:
+                try:
+                    cleaned_html = get_html(context, entry, sub)
+                    if convert_with_markitdown(md, cleaned_html, entry, MD_DIR):
+                        mark_seen(entry, sub["db_path"], SEEN_LIMIT)
+                        success += 1
+                except Exception as e:
+                    print(
+                        f"处理文章时出错 {entry.get('title', 'Untitled')}: {e}", file=sys.stderr)
 
         context.close()
         browser.close()
 
     print(f"\n完成：{success}/{len(new_entries)} 篇转换成功。")
 
-    keep_db_rows(10)
-
-    # run_move_file_script()
+    # run_move_file_script(move_file_script_path)
 
     # print("\nmovefile successfully")
 
