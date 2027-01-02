@@ -328,7 +328,7 @@ def process():
             new_entries = filter_new_entries(all_items, sub["db_path"])
             if not new_entries:
                 print("没有新文章。")
-                sys.exit(0)
+                continue
             print(f"发现 {len(new_entries)} 篇新文章，开始逐个转换：\n")
 
             success = 0
@@ -341,11 +341,11 @@ def process():
                 except Exception as e:
                     print(
                         f"处理文章时出错 {entry.get('title', 'Untitled')}: {e}", file=sys.stderr)
-
+            print(f"\n完成：{success}/{len(new_entries)} 篇转换成功。")
+                                 
         context.close()
         browser.close()
-
-    print(f"\n完成：{success}/{len(new_entries)} 篇转换成功。")
+    
 
     # run_move_file_script(move_file_script_path)
 
